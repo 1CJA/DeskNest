@@ -1,5 +1,9 @@
 @echo off
 cd /d "%~dp0"
+if exist "dist\0.1.3\DeskNest\DeskNest.exe" (
+  start "" "dist\0.1.3\DeskNest\DeskNest.exe"
+  exit /b
+)
 if exist "dist\0.1.2\DeskNest\DeskNest.exe" (
   start "" "dist\0.1.2\DeskNest\DeskNest.exe"
   exit /b

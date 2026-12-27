@@ -1,11 +1,27 @@
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import logging
 import os
 import shutil
+import sys
 from pathlib import Path
 
-from PySide6.QtCore import QFileInfo, QPoint, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QFileInfo,
+    QParallelAnimationGroup,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -31,8 +47,8 @@ from desknest.services.backup import BackupService
 from desknest.services.launcher import Launcher
 from desknest.services.monitor import DesktopMonitor
 from desknest.services.scanner import DesktopScanner
-from desknest.ui.dialogs import TYPES, RestoreDialog, ScanDialog
-from desknest.ui.icons import svg_icon, svg_pixmap
+from desknest.ui.dialogs import TYPES, CategoryNameDialog, ConfirmDialog, OpacityDialog, RestoreDialog, ScanDialog
+from desknest.ui.icons import app_icon, svg_icon, svg_pixmap
 from desknest.ui.theme import stylesheet
 from desknest.ui.widgets import (
     FAVORITES_ID,
@@ -45,6 +61,7 @@ from desknest.ui.widgets import (
     ItemGrid,
     SegmentedFilter,
     ToastLabel,
+    make_glass_menu,
 )
 from desknest.windows.backdrop import apply_window_effects, update_round_region
 from desknest.windows.hotkey import GlobalHotkey
@@ -83,10 +100,13 @@ class MainWindow(QMainWindow):
         self._scan_worker = None
         self._icon_cache = {}
         self._drag_pos: QPoint | None = None
+        self._integrations = integrations
+        self._anim_group: QParallelAnimationGroup | None = None
+        self._saved_geometry: QRect | None = None
         self.icons = QFileIconProvider()
 
         self.setWindowTitle(f"DeskNest · 桌屿 {__version__}")
-        self.setWindowIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon))
+        self.setWindowIcon(app_icon())
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setMinimumSize(860, 560)
@@ -150,7 +170,6 @@ class MainWindow(QMainWindow):
         self.add_cat_button = QPushButton()
         self.add_cat_button.setObjectName("icon_btn")
         self.add_cat_button.setFixedSize(24, 24)
-        self.add_cat_button.setToolTip("新建分区")
         self.add_cat_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.add_cat_button.clicked.connect(self._create_category)
         heading.addWidget(self.add_cat_button)
@@ -163,38 +182,27 @@ class MainWindow(QMainWindow):
         self.categories.filesDropped.connect(self._queue_file_import)
         self.categories.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.categories.customContextMenuRequested.connect(self._category_context_menu)
-        self.categories.setToolTip("拖入桌面图标即可收纳；右键分区可重命名或删除。")
+        self.categories.menuRequested.connect(self._show_category_menu_at)
         side.addWidget(self.categories, 1)
 
         # Minimal bottom icon-only footer strip
         footer = QHBoxLayout()
-        footer.setContentsMargins(6, 4, 6, 0)
+        footer.setContentsMargins(10, 4, 10, 0)
         self.footer_settings_btn = QPushButton()
         self.footer_settings_btn.setObjectName("icon_btn")
         self.footer_settings_btn.setFixedSize(30, 30)
-        self.footer_settings_btn.setToolTip("设置与更多")
         self.footer_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.footer_settings_btn.clicked.connect(self._settings_menu_from_footer)
 
         self.footer_theme_btn = QPushButton()
         self.footer_theme_btn.setObjectName("icon_btn")
         self.footer_theme_btn.setFixedSize(30, 30)
-        self.footer_theme_btn.setToolTip("切换深色 / 浅色外观")
         self.footer_theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.footer_theme_btn.clicked.connect(self._toggle_theme)
-
-        self.footer_backup_btn = QPushButton()
-        self.footer_backup_btn.setObjectName("icon_btn")
-        self.footer_backup_btn.setFixedSize(30, 30)
-        self.footer_backup_btn.setToolTip("备份与恢复")
-        self.footer_backup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.footer_backup_btn.clicked.connect(self._backup_menu)
 
         footer.addWidget(self.footer_settings_btn)
         footer.addStretch()
         footer.addWidget(self.footer_theme_btn)
-        footer.addStretch()
-        footer.addWidget(self.footer_backup_btn)
         side.addLayout(footer)
         outer.addWidget(self.sidebar)
 
@@ -239,14 +247,6 @@ class MainWindow(QMainWindow):
         self.scan_button.clicked.connect(self._scan_desktop)
         header.addWidget(self.scan_button)
 
-        # Subtle circular '...' button
-        self.menu_button = QPushButton()
-        self.menu_button.setObjectName("glass_circle")
-        self.menu_button.setToolTip("更多选项")
-        self.menu_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.menu_button.clicked.connect(self._settings_menu)
-        header.addWidget(self.menu_button)
-
         header.addSpacing(6)
 
         # Windows-style minimize / maximize / close controls on top-right
@@ -257,7 +257,7 @@ class MainWindow(QMainWindow):
         self.win_min_btn.setFixedSize(32, 30)
         self.win_min_btn.setToolTip("最小化")
         self.win_min_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.win_min_btn.clicked.connect(self.showMinimized)
+        self.win_min_btn.clicked.connect(self._minimize_animated)
 
         self.win_max_btn = QPushButton()
         self.win_max_btn.setObjectName("win_btn")
@@ -321,6 +321,7 @@ class MainWindow(QMainWindow):
         self.toast = ToastLabel(self.root)
 
         # Keyboard shortcuts
+        QApplication.instance().installEventFilter(self)
         self.undo_action = QAction("撤销上次操作", self)
         self.undo_action.setShortcut(QKeySequence.StandardKey.Undo)
         self.undo_action.triggered.connect(self._undo)
@@ -346,9 +347,59 @@ class MainWindow(QMainWindow):
         )
         self.item_list.addAction(launch_action)
 
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.MouseButtonPress and hasattr(self, "search"):
+            if self.search.hasFocus() and watched is not self.search:
+                if not (hasattr(watched, "parentWidget") and self.search.isAncestorOf(watched)):
+                    # Only clear focus for clicks belonging to this window.
+                    if watched is self or (hasattr(watched, "window") and watched.window() is self):
+                        self.search.clearFocus()
+        return super().eventFilter(watched, event)
+
     # ---- Frameless Window Dragging & Resize ----
+    def nativeEvent(self, event_type, message):
+        if sys.platform == "win32" and message is not None and not self.isMaximized():
+            try:
+                addr = int(message)
+                if not addr:
+                    return super().nativeEvent(event_type, message)
+                msg = wintypes.MSG.from_address(addr)
+                if msg.message == 0x0084:  # WM_NCHITTEST
+                    rect = wintypes.RECT()
+                    if ctypes.windll.user32.GetWindowRect(wintypes.HWND(msg.hWnd), ctypes.byref(rect)):
+                        x = ctypes.c_short(msg.lParam & 0xFFFF).value
+                        y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
+                        margin = int(round(8 * (self.devicePixelRatioF() or 1.0)))
+                        left = rect.left <= x < rect.left + margin
+                        right = rect.right - margin < x <= rect.right
+                        top = rect.top <= y < rect.top + margin
+                        bottom = rect.bottom - margin < y <= rect.bottom
+                        if top and left:
+                            return True, 13  # HTTOPLEFT
+                        if top and right:
+                            return True, 14  # HTTOPRIGHT
+                        if bottom and left:
+                            return True, 16  # HTBOTTOMLEFT
+                        if bottom and right:
+                            return True, 17  # HTBOTTOMRIGHT
+                        if left:
+                            return True, 10  # HTLEFT
+                        if right:
+                            return True, 11  # HTRIGHT
+                        if top:
+                            return True, 12  # HTTOP
+                        if bottom:
+                            return True, 15  # HTBOTTOM
+            except Exception:
+                pass
+        return super().nativeEvent(event_type, message)
+
     def _sync_window_region(self):
-        if self.isMaximized():
+        maximized = self.isMaximized()
+        if hasattr(self, "root") and self.root.rounded == maximized:
+            self.root.rounded = not maximized
+            self.root.update()
+        if maximized:
             update_round_region(int(self.winId()), self.width(), self.height(), 0)
         else:
             dpr = self.devicePixelRatioF() or 1.0
@@ -358,6 +409,11 @@ class MainWindow(QMainWindow):
                 int(round(self.height() * dpr)),
                 int(round(22 * dpr)),
             )
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._sync_window_region()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -401,6 +457,52 @@ class MainWindow(QMainWindow):
             return
         super().mouseDoubleClickEvent(event)
 
+    def _stop_window_anim(self):
+        if self._anim_group is not None:
+            self._anim_group.stop()
+            self._anim_group.deleteLater()
+            self._anim_group = None
+
+    def _minimize_animated(self):
+        if not self._integrations or self.isMaximized() or self._anim_group is not None:
+            self.showMinimized()
+            return
+        start_geo = self.geometry()
+        self._saved_geometry = QRect(start_geo)
+        screen = self.screen().availableGeometry() if self.screen() else start_geo
+        tw = max(int(start_geo.width() * 0.56), 320)
+        th = max(int(start_geo.height() * 0.56), 200)
+        tx = start_geo.center().x() - tw // 2
+        ty = min(screen.bottom() - th + 60, start_geo.bottom())
+        end_geo = QRect(tx, ty, tw, th)
+
+        geo_anim = QPropertyAnimation(self, b"geometry")
+        geo_anim.setDuration(210)
+        geo_anim.setStartValue(start_geo)
+        geo_anim.setEndValue(end_geo)
+        geo_anim.setEasingCurve(QEasingCurve.Type.InCubic)
+
+        fade_anim = QPropertyAnimation(self, b"windowOpacity")
+        fade_anim.setDuration(200)
+        fade_anim.setStartValue(1.0)
+        fade_anim.setEndValue(0.0)
+        fade_anim.setEasingCurve(QEasingCurve.Type.InQuad)
+
+        group = QParallelAnimationGroup(self)
+        group.addAnimation(geo_anim)
+        group.addAnimation(fade_anim)
+
+        def finish():
+            self._anim_group = None
+            self.showMinimized()
+            if self._saved_geometry is not None:
+                self.setGeometry(self._saved_geometry)
+            self.setWindowOpacity(1.0)
+
+        group.finished.connect(finish)
+        self._anim_group = group
+        group.start()
+
     def _toggle_maximize(self):
         if self.isMaximized():
             self.showNormal()
@@ -422,7 +524,7 @@ class MainWindow(QMainWindow):
             return
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
         self.tray.setToolTip("DeskNest · 桌屿")
-        self.tray_menu = QMenu(self)
+        self.tray_menu = make_glass_menu(self)
         self.tray_menu.addAction("打开 DeskNest", self._show_window)
         self.tray_menu.addAction("扫描桌面", self._scan_desktop)
         self.tray_menu.addSeparator()
@@ -439,16 +541,12 @@ class MainWindow(QMainWindow):
         icon_color = "#D5DBE6" if self.dark_mode else "#3C4250"
         muted_color = "#9AA3B5" if self.dark_mode else "#767C88"
         self.search_icon.setPixmap(svg_pixmap("search", muted_color, size=14))
-        self.menu_button.setIcon(svg_icon("more", icon_color, size=16))
-        self.menu_button.setIconSize(QSize(16, 16))
         self.add_cat_button.setIcon(svg_icon("plus", muted_color, size=14))
         self.add_cat_button.setIconSize(QSize(14, 14))
         self.footer_settings_btn.setIcon(svg_icon("settings", muted_color, size=16))
         self.footer_settings_btn.setIconSize(QSize(16, 16))
         self.footer_theme_btn.setIcon(svg_icon("sun" if self.dark_mode else "moon", muted_color, size=16))
         self.footer_theme_btn.setIconSize(QSize(16, 16))
-        self.footer_backup_btn.setIcon(svg_icon("archive", muted_color, size=16))
-        self.footer_backup_btn.setIconSize(QSize(16, 16))
         self.win_min_btn.setIcon(svg_icon("win_min", icon_color, size=13, stroke_width=1.4))
         self.win_min_btn.setIconSize(QSize(13, 13))
         self.win_max_btn.setIcon(svg_icon("win_max", icon_color, size=12, stroke_width=1.4))
@@ -464,6 +562,7 @@ class MainWindow(QMainWindow):
         self.categories.set_dark(self.dark_mode)
         self.empty.set_dark(self.dark_mode)
         self.root.set_background(self.database.setting("background", ""), self.dark_mode)
+        self.root.set_opacity(self._background_opacity())
         self._update_ui_icons()
         try:
             pixels = int(self.database.setting("icon_size", "48"))
@@ -471,6 +570,12 @@ class MainWindow(QMainWindow):
             pixels = 48
         self.item_list.set_icon_size(min(80, max(32, pixels)))
         apply_window_effects(int(self.winId()), self.dark_mode)
+
+    def _background_opacity(self) -> int:
+        try:
+            return max(15, min(100, int(self.database.setting("background_opacity", "60"))))
+        except (TypeError, ValueError):
+            return 60
 
     def _toggle_theme(self):
         self.database.set_setting("theme", "light" if self.dark_mode else "dark")
@@ -601,9 +706,9 @@ class MainWindow(QMainWindow):
             self._show_error("操作失败", error)
 
     def _create_category(self):
-        name, ok = QInputDialog.getText(self, "新建分区", "分区名称")
-        if ok:
-            category = self._mutate(lambda: self.database.create_category(name))
+        dialog = CategoryNameDialog("新建分区", "", "创建", show_suggestions=True, dark=self.dark_mode, parent=self)
+        if dialog.exec() == dialog.DialogCode.Accepted:
+            category = self._mutate(lambda: self.database.create_category(dialog.category_name()))
             if category:
                 self.current_view = "category"
                 self.current_category_id = category.id
@@ -611,38 +716,48 @@ class MainWindow(QMainWindow):
 
     def _category_context_menu(self, position):
         row = self.categories.itemAt(position)
-        menu = QMenu(self)
+        cat_id = int(row.data(ROLE) or 0) if row else 0
+        row_idx = self.categories.row(row) if row else -1
+        if row_idx >= 0:
+            self.categories.setCurrentRow(row_idx)
+        self.categories.set_menu_state(row_idx, True)
+        self._show_category_menu_at(cat_id, self.categories.viewport().mapToGlobal(position))
+
+    def _show_category_menu_at(self, cat_id: int, global_pos: QPoint):
+        menu = make_glass_menu(self)
         new_action = menu.addAction("新建分区")
         rename_action = None
         delete_action = None
-        cat_id = int(row.data(ROLE) or 0) if row else 0
         if cat_id > 0:
             menu.addSeparator()
             rename_action = menu.addAction("重命名分区")
             delete_action = menu.addAction("删除分区")
-        chosen = menu.exec(self.categories.viewport().mapToGlobal(position))
+        menu.adjustSize()
+        try:
+            chosen = menu.exec(global_pos)
+        finally:
+            self.categories.set_menu_state(-1, False)
         if chosen == new_action:
             self._create_category()
         elif chosen and chosen == rename_action:
             category = self.database.category(cat_id)
             if category:
-                name, ok = QInputDialog.getText(self, "重命名分区", "名称", text=category.name)
-                if ok:
-                    self._mutate(lambda: self.database.rename_category(category.id, name))
+                dialog = CategoryNameDialog("重命名分区", category.name, "保存", show_suggestions=False, dark=self.dark_mode, parent=self)
+                if dialog.exec() == dialog.DialogCode.Accepted:
+                    self._mutate(lambda: self.database.rename_category(category.id, dialog.category_name()))
         elif chosen and chosen == delete_action:
             category = self.database.category(cat_id)
-            if (
-                category
-                and QMessageBox.question(
-                    self,
+            if category:
+                dialog = ConfirmDialog(
                     "删除分区",
-                    f"删除「{category.name}」？项目将移至第一个保留的分区，可使用 Ctrl+Z 撤销。",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
+                    f"确定删除「{category.name}」？里面的项目将移至第一个保留的分区，可按 Ctrl+Z 撤销。",
+                    confirm_text="删除",
+                    danger=True,
+                    dark=self.dark_mode,
+                    parent=self,
                 )
-                == QMessageBox.StandardButton.Yes
-            ):
-                self._mutate(lambda: self.database.delete_category(category.id))
+                if dialog.exec() == dialog.DialogCode.Accepted:
+                    self._mutate(lambda: self.database.delete_category(category.id))
 
     def _reorder_categories(self, source, target):
         ids = [c.id for c in self.database.categories()]
@@ -759,7 +874,7 @@ class MainWindow(QMainWindow):
         item = self.database.item(item_id)
         if not item:
             return
-        menu = QMenu(self)
+        menu = make_glass_menu(self)
         launch = menu.addAction("启动")
         favorite = menu.addAction("取消收藏" if item.is_favorite else "收藏")
         pin = menu.addAction("取消置顶" if item.is_pinned else "置顶")
@@ -790,7 +905,7 @@ class MainWindow(QMainWindow):
 
     # ---- Settings & Backup Menus ----
     def _backup_menu(self):
-        menu = QMenu(self)
+        menu = make_glass_menu(self)
         backup = menu.addAction("立即备份")
         export = menu.addAction("导出备份…")
         menu.addSeparator()
@@ -822,14 +937,12 @@ class MainWindow(QMainWindow):
     def _settings_menu_from_footer(self):
         self._open_settings_menu(self.footer_settings_btn, above=True)
 
-    def _settings_menu(self):
-        self._open_settings_menu(self.menu_button, above=False)
-
     def _open_settings_menu(self, anchor, above: bool = False):
-        menu = QMenu(self)
+        menu = make_glass_menu(self)
         theme = menu.addAction("切换到浅色外观" if self.dark_mode else "切换到深色外观")
         size_menu = menu.addMenu("图标大小")
         sizes = {size_menu.addAction(label): size for label, size in (("紧凑", 36), ("标准", 48), ("大图标", 64))}
+        opacity_action = menu.addAction(f"背景透明度（{self._background_opacity()}%）…")
         background = menu.addAction("选择背景图片…")
         clear_bg = menu.addAction("使用默认玻璃背景")
         startup = menu.addAction("开机启动")
@@ -853,6 +966,14 @@ class MainWindow(QMainWindow):
                 self.database.set_setting("theme", "light" if self.dark_mode else "dark")
             elif chosen in sizes:
                 self.database.set_setting("icon_size", str(sizes[chosen]))
+            elif chosen == opacity_action:
+                current = self._background_opacity()
+                dialog = OpacityDialog(current, dark=self.dark_mode, parent=self)
+                dialog.changed.connect(self.root.set_opacity)
+                if dialog.exec() == dialog.DialogCode.Accepted:
+                    self.database.set_setting("background_opacity", str(dialog.value()))
+                else:
+                    self.root.set_opacity(current)
             elif chosen == background:
                 path, _ = QFileDialog.getOpenFileName(self, "选择背景", "", "图片 (*.png *.jpg *.jpeg *.bmp)")
                 if path:
@@ -911,9 +1032,37 @@ class MainWindow(QMainWindow):
             self._show_window()
 
     def _show_window(self):
+        self._stop_window_anim()
+        self.setWindowOpacity(1.0)
+        if self._saved_geometry is not None and not self.isMaximized():
+            self.setGeometry(self._saved_geometry)
         self.showNormal()
+        self._sync_window_region()
         self.raise_()
         self.activateWindow()
+        if self._integrations and not self.isMaximized():
+            end_geo = self.geometry()
+            sw = max(int(end_geo.width() * 0.86), 400)
+            sh = max(int(end_geo.height() * 0.86), 260)
+            sx = end_geo.center().x() - sw // 2
+            sy = end_geo.center().y() - sh // 2 + 28
+            self.setWindowOpacity(0.0)
+            geo_anim = QPropertyAnimation(self, b"geometry")
+            geo_anim.setDuration(200)
+            geo_anim.setStartValue(QRect(sx, sy, sw, sh))
+            geo_anim.setEndValue(end_geo)
+            geo_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            fade_anim = QPropertyAnimation(self, b"windowOpacity")
+            fade_anim.setDuration(190)
+            fade_anim.setStartValue(0.0)
+            fade_anim.setEndValue(1.0)
+            fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            group = QParallelAnimationGroup(self)
+            group.addAnimation(geo_anim)
+            group.addAnimation(fade_anim)
+            group.finished.connect(lambda: setattr(self, "_anim_group", None))
+            self._anim_group = group
+            group.start()
 
     def _quit(self):
         self._allow_close = True
@@ -933,6 +1082,9 @@ class MainWindow(QMainWindow):
             self.hotkey.close()
         if self.tray:
             self.tray.hide()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
         self.database.close()
         event.accept()
         QApplication.instance().quit()

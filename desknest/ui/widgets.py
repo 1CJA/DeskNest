@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 from PySide6.QtCore import (
     QMimeData,
     QPoint,
@@ -27,6 +29,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QListWidget,
+    QMenu,
     QPushButton,
     QStyle,
     QStyledItemDelegate,
@@ -43,6 +46,23 @@ COUNT_ROLE = ROLE + 2      # category item count (int)
 ICON_NAME_ROLE = ROLE + 3  # sidebar svg icon name (str)
 
 FAVORITES_ID = -1
+
+
+def make_glass_menu(parent=None) -> QMenu:
+    """Create a true rounded translucent QMenu with no square OS backdrop corners."""
+    menu = QMenu(parent)
+    menu.setWindowFlags(
+        Qt.WindowType.Popup
+        | Qt.WindowType.FramelessWindowHint
+        | Qt.WindowType.NoDropShadowWindowHint
+    )
+    menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+    return menu
+
+
+def _sidebar_more_rect(item_rect: QRect) -> QRectF:
+    rect = QRectF(item_rect).adjusted(2, 2, -2, -2)
+    return QRectF(rect.right() - 26, rect.center().y() - 10, 20, 20)
 
 
 def accept_local_files(event):
@@ -146,7 +166,8 @@ class SegmentedFilter(QFrame):
         self.setObjectName("segment_bar")
         self.setFixedHeight(32)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
+        # Keep 3px top/bottom/left/right symmetry inside the 1px bordered 32px frame.
+        layout.setContentsMargins(3, 0, 3, 0)
         layout.setSpacing(2)
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
@@ -162,7 +183,7 @@ class SegmentedFilter(QFrame):
             self._group.addButton(btn)
             self._buttons[key] = btn
             btn.clicked.connect(lambda checked=False, k=key: self.changed.emit(k))
-            layout.addWidget(btn)
+            layout.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def set_current(self, key: str):
         btn = self._buttons.get(key)
@@ -245,10 +266,11 @@ class SidebarDelegate(QStyledItemDelegate):
         dark = bool(widget.property("dark"))
         hovered_row = widget.property("hover_row")
         drop_row = widget.property("drop_row")
+        menu_row = widget.property("menu_row")
         row = index.row()
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         is_drop = drop_row == row
-        is_hover = hovered_row == row
+        is_hover = hovered_row == row or menu_row == row
 
         rect = QRectF(option.rect).adjusted(2, 2, -2, -2)
         painter.save()
@@ -283,13 +305,22 @@ class SidebarDelegate(QStyledItemDelegate):
         label = painter.fontMetrics().elidedText(index.data() or "", Qt.TextElideMode.ElideRight, int(text_rect.width()))
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
 
-        count = index.data(COUNT_ROLE)
-        if count is not None and count > 0:
-            cfont = QFont(option.font)
-            cfont.setPointSize(9)
-            painter.setFont(cfont)
-            painter.setPen(QColor("#8E97A8" if dark else "#8A909B"))
-            painter.drawText(rect.adjusted(0, 0, -10, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, str(count))
+        cat_id = int(index.data(ROLE) or 0)
+        if is_hover and cat_id > 0:
+            mrect = _sidebar_more_rect(option.rect)
+            painter.setBrush(QColor(255, 255, 255, 24 if dark else 140))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(mrect)
+            pm = svg_pixmap("more", "#E6EBF5" if dark else "#3C4250", size=13)
+            painter.drawPixmap(int(mrect.center().x() - 6.5), int(mrect.center().y() - 6.5), pm)
+        else:
+            count = index.data(COUNT_ROLE)
+            if count is not None and count > 0:
+                cfont = QFont(option.font)
+                cfont.setPointSize(9)
+                painter.setFont(cfont)
+                painter.setPen(QColor("#8E97A8" if dark else "#8A909B"))
+                painter.drawText(rect.adjusted(0, 0, -10, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, str(count))
 
         painter.restore()
 
@@ -298,6 +329,7 @@ class CategoryListWidget(QListWidget):
     itemDropped = Signal(int, int)
     categoryDropped = Signal(int, int)
     filesDropped = Signal(list, int)
+    menuRequested = Signal(int, QPoint)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -309,7 +341,10 @@ class CategoryListWidget(QListWidget):
         self.setMouseTracking(True)
         self.setProperty("hover_row", -1)
         self.setProperty("drop_row", -1)
+        self.setProperty("menu_row", -1)
         self.setProperty("dark", False)
+        self._last_menu_close_time = 0.0
+        self._menu_open = False
         self.setItemDelegate(SidebarDelegate(self))
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
 
@@ -317,7 +352,17 @@ class CategoryListWidget(QListWidget):
         self.setProperty("dark", dark)
         self.viewport().update()
 
+    def set_menu_state(self, row: int, is_open: bool):
+        self._menu_open = is_open
+        self.setProperty("menu_row", row if is_open else -1)
+        if not is_open:
+            self._last_menu_close_time = time.monotonic()
+            self.setProperty("hover_row", -1)
+        self.viewport().update()
+
     def mouseMoveEvent(self, event):
+        if self._menu_open:
+            return
         item = self.itemAt(event.position().toPoint())
         row = self.row(item) if item else -1
         if row != self.property("hover_row"):
@@ -326,9 +371,34 @@ class CategoryListWidget(QListWidget):
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event):
-        self.setProperty("hover_row", -1)
-        self.viewport().update()
+        if not self._menu_open:
+            self.setProperty("hover_row", -1)
+            self.viewport().update()
         super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if self._menu_open:
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            item = self.itemAt(pos)
+            if item and int(item.data(ROLE) or 0) > 0:
+                vr = self.visualItemRect(item)
+                mrect = _sidebar_more_rect(vr)
+                if mrect.adjusted(-2, -2, 2, 2).contains(pos):
+                    event.accept()
+                    # Ignore clicks that arrive immediately after dismissing the popup (Qt replay quirk).
+                    if time.monotonic() - self._last_menu_close_time < 0.25:
+                        return
+                    cat_id = int(item.data(ROLE))
+                    row_idx = self.row(item)
+                    self.setCurrentRow(row_idx)
+                    global_pos = self.viewport().mapToGlobal(QPoint(int(vr.right()) + 8, int(vr.top())))
+                    self.set_menu_state(row_idx, True)
+                    QTimer.singleShot(0, lambda cid=cat_id, gp=global_pos: self.menuRequested.emit(cid, gp))
+                    return
+        super().mousePressEvent(event)
 
     def mimeData(self, items):
         mime = QMimeData()
@@ -559,8 +629,10 @@ class ItemGrid(QListWidget):
             if item:
                 mrect = _more_button_rect(self.visualItemRect(item))
                 if mrect.adjusted(-4, -4, 4, 4).contains(pos):
-                    self.menuRequested.emit(int(item.data(ROLE)), self.viewport().mapToGlobal(pos))
+                    item_id = int(item.data(ROLE))
+                    global_pos = self.viewport().mapToGlobal(pos)
                     event.accept()
+                    QTimer.singleShot(0, lambda iid=item_id, gp=global_pos: self.menuRequested.emit(iid, gp))
                     return
         super().mousePressEvent(event)
 
@@ -649,6 +721,7 @@ class Background(QWidget):
         self._raw_pixmap = QPixmap()
         self._blurred_pixmap = QPixmap()
         self._blurred_size = QSize()
+        self._opacity = 60
         self.dark = False
         self.rounded = True
 
@@ -668,6 +741,10 @@ class Background(QWidget):
         self._blurred_pixmap = QPixmap()
         self._blurred_size = QSize()
         self.dark = dark
+        self.update()
+
+    def set_opacity(self, percent: int):
+        self._opacity = max(15, min(100, int(percent)))
         self.update()
 
     def _ensure_blurred(self):
@@ -698,24 +775,28 @@ class Background(QWidget):
         clip.addRoundedRect(rect, radius, radius)
         painter.setClipPath(clip)
 
+        alpha_base = int(round(self._opacity * 2.55))
         if not self._raw_pixmap.isNull():
             self._ensure_blurred()
             bx = (self.width() - self._blurred_pixmap.width()) // 2
             by = (self.height() - self._blurred_pixmap.height()) // 2
             painter.drawPixmap(bx, by, self._blurred_pixmap)
-            overlay = QColor(18, 22, 32, 165) if self.dark else QColor(246, 248, 252, 165)
+            overlay = QColor(18, 22, 32, alpha_base) if self.dark else QColor(246, 248, 252, alpha_base)
             painter.fillRect(self.rect(), overlay)
         else:
             # Translucent frosted glass tint so real Windows DWM blur shines through!
+            a1 = max(20, min(255, alpha_base - 4))
+            a2 = max(15, min(255, alpha_base - 14))
+            a3 = max(25, min(255, alpha_base + 4))
             grad = QLinearGradient(0, 0, self.width(), self.height())
             if self.dark:
-                grad.setColorAt(0.0, QColor(24, 32, 50, 148))
-                grad.setColorAt(0.5, QColor(18, 23, 35, 138))
-                grad.setColorAt(1.0, QColor(26, 31, 46, 152))
+                grad.setColorAt(0.0, QColor(24, 32, 50, a1))
+                grad.setColorAt(0.5, QColor(18, 23, 35, a2))
+                grad.setColorAt(1.0, QColor(26, 31, 46, a3))
             else:
-                grad.setColorAt(0.0, QColor(244, 247, 252, 162))
-                grad.setColorAt(0.5, QColor(246, 248, 252, 150))
-                grad.setColorAt(1.0, QColor(236, 241, 249, 166))
+                grad.setColorAt(0.0, QColor(244, 247, 252, a1))
+                grad.setColorAt(0.5, QColor(246, 248, 252, a2))
+                grad.setColorAt(1.0, QColor(236, 241, 249, a3))
             painter.fillRect(self.rect(), grad)
 
             # Soft ambient radial glow highlights for subtle depth

@@ -13,9 +13,12 @@ os.chdir(root)
 # Each release gets its own directory, so building cannot overwrite a running older app.
 release_root = root / "dist" / __version__
 app_dir = release_root / "DeskNest"
+icon_path = root / "desknest" / "assets" / "desknest.ico"
 os.environ["PYINSTALLER_CONFIG_DIR"] = str(root/"build"/"pyinstaller-cache")
 subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
-    "--name", "DeskNest", "--distpath", str(release_root), "--exclude-module", "PySide6.QtWebEngineCore",
+    "--name", "DeskNest", "--icon", str(icon_path),
+    "--add-data", f"{icon_path};desknest/assets",
+    "--distpath", str(release_root), "--exclude-module", "PySide6.QtWebEngineCore",
     "--exclude-module", "PySide6.QtWebEngineWidgets", "--exclude-module", "PySide6.QtQml",
     "--exclude-module", "PySide6.QtQuick", "--exclude-module", "PySide6.QtPdf",
     "--exclude-module", "win32ui", "--hidden-import", "win32com.shell.shell",

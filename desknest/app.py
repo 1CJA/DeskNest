@@ -20,12 +20,14 @@ def main():
     from PySide6.QtWidgets import QApplication, QMessageBox
     from desknest.config import APP_DATA_DIR, ensure_app_dirs
     from desknest.storage.database import Database
+    from desknest.ui.icons import app_icon
     from desknest.ui.main_window import MainWindow
 
     app = QApplication(sys.argv[:1])
     app.setApplicationName("DeskNest")
     app.setOrganizationName("DeskNest")
     app.setApplicationDisplayName("DeskNest · 桌屿")
+    app.setWindowIcon(app_icon())
     app.setStyle("Fusion")
     database = None
     lock = None

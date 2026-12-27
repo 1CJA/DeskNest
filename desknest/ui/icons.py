@@ -162,20 +162,13 @@ def svg_icon(name: str, color: str, size: int = 18, stroke_width: float = 1.75) 
 
 
 def app_logo_pixmap(size: int = 28) -> QPixmap:
-    """Minimal rounded-square Apple-style DeskNest brand mark."""
+    """Minimal flat layered-card DeskNest brand mark."""
     svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
-        '<defs>'
-        '<linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
-        '<stop offset="0%" stop-color="#4A8DFF"/>'
-        '<stop offset="100%" stop-color="#2563EB"/>'
-        '</linearGradient>'
-        '</defs>'
-        '<rect x="2" y="2" width="60" height="60" rx="16" fill="url(#g)"/>'
-        '<rect x="14" y="14" width="15" height="15" rx="4.5" fill="#FFFFFF" fill-opacity="0.95"/>'
-        '<rect x="35" y="14" width="15" height="15" rx="4.5" fill="#FFFFFF" fill-opacity="0.72"/>'
-        '<rect x="14" y="35" width="15" height="15" rx="4.5" fill="#FFFFFF" fill-opacity="0.72"/>'
-        '<rect x="35" y="35" width="15" height="15" rx="4.5" fill="#FFFFFF" fill-opacity="0.95"/>'
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
+        '<rect x="4" y="4" width="120" height="120" rx="28" fill="#18181B"/>'
+        '<rect x="28" y="30" width="72" height="16" rx="8" fill="#52525B"/>'
+        '<rect x="28" y="56" width="72" height="16" rx="8" fill="#A1A1AA"/>'
+        '<rect x="28" y="82" width="72" height="16" rx="8" fill="#FAFAFA"/>'
         '</svg>'
     )
     dpr = 2
@@ -189,3 +182,26 @@ def app_logo_pixmap(size: int = 28) -> QPixmap:
     painter.end()
     pixmap.setDevicePixelRatio(dpr)
     return pixmap
+
+
+def app_icon() -> QIcon:
+    """Multi-resolution QIcon for window, taskbar, and system tray."""
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
+        '<rect x="4" y="4" width="120" height="120" rx="28" fill="#18181B"/>'
+        '<rect x="28" y="30" width="72" height="16" rx="8" fill="#52525B"/>'
+        '<rect x="28" y="56" width="72" height="16" rx="8" fill="#A1A1AA"/>'
+        '<rect x="28" y="82" width="72" height="16" rx="8" fill="#FAFAFA"/>'
+        '</svg>'
+    )
+    renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+    icon = QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        pm = QPixmap(size, size)
+        pm.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        renderer.render(painter, QRectF(0, 0, size, size))
+        painter.end()
+        icon.addPixmap(pm)
+    return icon
