@@ -14,6 +14,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QColor,
+    QDrag,
     QFont,
     QLinearGradient,
     QPainter,
@@ -48,9 +49,7 @@ ICON_NAME_ROLE = ROLE + 3  # sidebar svg icon name (str)
 FAVORITES_ID = -1
 
 
-def make_glass_menu(parent=None) -> QMenu:
-    """Create a true rounded translucent QMenu with no square OS backdrop corners."""
-    menu = QMenu(parent)
+def _apply_glass_menu_flags(menu: QMenu) -> QMenu:
     menu.setWindowFlags(
         Qt.WindowType.Popup
         | Qt.WindowType.FramelessWindowHint
@@ -58,6 +57,21 @@ def make_glass_menu(parent=None) -> QMenu:
     )
     menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
     return menu
+
+
+class _GlassMenu(QMenu):
+    """QMenu whose submenus also inherit frameless translucent rounded corners."""
+
+    def addMenu(self, *args):
+        submenu = super().addMenu(*args)
+        if isinstance(submenu, QMenu):
+            _apply_glass_menu_flags(submenu)
+        return submenu
+
+
+def make_glass_menu(parent=None) -> QMenu:
+    """Create a true rounded translucent QMenu with no square OS backdrop corners."""
+    return _apply_glass_menu_flags(_GlassMenu(parent))
 
 
 def _sidebar_more_rect(item_rect: QRect) -> QRectF:
@@ -275,6 +289,7 @@ class SidebarDelegate(QStyledItemDelegate):
         rect = QRectF(option.rect).adjusted(2, 2, -2, -2)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
         if is_drop:
             painter.setBrush(QColor(0, 122, 255, 42 if dark else 26))
@@ -313,14 +328,6 @@ class SidebarDelegate(QStyledItemDelegate):
             painter.drawEllipse(mrect)
             pm = svg_pixmap("more", "#E6EBF5" if dark else "#3C4250", size=13)
             painter.drawPixmap(int(mrect.center().x() - 6.5), int(mrect.center().y() - 6.5), pm)
-        else:
-            count = index.data(COUNT_ROLE)
-            if count is not None and count > 0:
-                cfont = QFont(option.font)
-                cfont.setPointSize(9)
-                painter.setFont(cfont)
-                painter.setPen(QColor("#8E97A8" if dark else "#8A909B"))
-                painter.drawText(rect.adjusted(0, 0, -10, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, str(count))
 
         painter.restore()
 
@@ -400,6 +407,25 @@ class CategoryListWidget(QListWidget):
                     return
         super().mousePressEvent(event)
 
+    def startDrag(self, supportedActions):
+        items = self.selectedItems()
+        if not items:
+            return
+        mime = self.mimeData(items)
+        if mime is None:
+            return
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        icon = items[0].icon()
+        if not icon.isNull():
+            pm = icon.pixmap(self._icon_px, self._icon_px)
+            if not pm.isNull():
+                drag.setPixmap(pm)
+                drag.setHotSpot(QPoint(pm.width() // 2, pm.height() // 2))
+        # Do NOT delegate to super().startDrag() — Qt removes the row from QListWidget
+        # on MoveAction before our deferred reorder callback runs, making icons vanish.
+        drag.exec(Qt.DropAction.MoveAction)
+
     def mimeData(self, items):
         mime = QMimeData()
         if items and int(items[0].data(ROLE) or 0) > 0:
@@ -466,8 +492,17 @@ class CategoryListWidget(QListWidget):
             event.ignore()
 
 
-def _more_button_rect(item_rect: QRect) -> QRectF:
-    tile = QRectF(item_rect).adjusted(6, 4, -6, -4)
+def _card_tile_rect(item_rect: QRect, icon_px: int) -> QRectF:
+    base_tile_w = max(108, icon_px + 64)
+    tile = QRectF(item_rect).adjusted(4, 4, -4, -4)
+    if tile.width() > base_tile_w:
+        dx = (tile.width() - base_tile_w) / 2
+        tile = tile.adjusted(dx, 0, -dx, 0)
+    return tile
+
+
+def _more_button_rect(item_rect: QRect, icon_px: int = 48) -> QRectF:
+    tile = _card_tile_rect(item_rect, icon_px)
     return QRectF(tile.right() - 26, tile.top() + 5, 21, 21)
 
 
@@ -484,9 +519,11 @@ class CardDelegate(QStyledItemDelegate):
         is_hover = hovered_row == index.row() or bool(option.state & QStyle.StateFlag.State_MouseOver)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
 
-        tile = QRectF(option.rect).adjusted(6, 4, -6, -4)
+        icon_px = grid.iconSize().width()
+        tile = _card_tile_rect(option.rect, icon_px)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
         # Hover / selected translucent halo (NO default boxy borders!)
         if is_hover or selected:
@@ -552,7 +589,7 @@ class CardDelegate(QStyledItemDelegate):
 
         # Hover quick-action '...' bubble
         if is_hover:
-            mrect = _more_button_rect(option.rect)
+            mrect = _more_button_rect(option.rect, icon_px)
             painter.setBrush(QColor(255, 255, 255, 36 if dark else 220))
             painter.setPen(QPen(QColor(255, 255, 255, 45 if dark else 20), 0.7))
             painter.drawEllipse(mrect)
@@ -592,7 +629,7 @@ class ItemGrid(QListWidget):
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.setDragEnabled(True)
         self.setAcceptDrops(True)
-        self.setSpacing(6)
+        self.setSpacing(0)
         self.setUniformItemSizes(True)
         self.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
         self.setWordWrap(False)
@@ -601,13 +638,36 @@ class ItemGrid(QListWidget):
         self.setProperty("dark", False)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setItemDelegate(CardDelegate(self))
+        self._icon_px = 48
         self.set_icon_size(48)
 
     def set_icon_size(self, pixels: int):
+        self._icon_px = pixels
         self.setIconSize(QSize(pixels, pixels))
-        cell_w = max(118, pixels + 80)
-        cell_h = pixels + 80
-        self.setGridSize(QSize(cell_w, cell_h))
+        self._update_grid_size()
+
+    def _update_grid_size(self):
+        base_w = max(118, self._icon_px + 70)
+        cell_h = self._icon_px + 80
+        vp_w = self.viewport().width()
+        if vp_w > base_w:
+            # Reserve scrollbar extent (6px) + small cushion so the last column never wraps.
+            avail = max(base_w, vp_w - 10)
+            cols = max(1, avail // base_w)
+            cell_w = max(base_w, avail // cols)
+        else:
+            cell_w = base_w
+        if self.gridSize() != QSize(cell_w, cell_h):
+            self.setGridSize(QSize(cell_w, cell_h))
+            self.doItemsLayout()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._update_grid_size()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_grid_size()
 
     def mouseMoveEvent(self, event):
         item = self.itemAt(event.position().toPoint())
@@ -627,14 +687,36 @@ class ItemGrid(QListWidget):
             pos = event.position().toPoint()
             item = self.itemAt(pos)
             if item:
-                mrect = _more_button_rect(self.visualItemRect(item))
+                mrect = _more_button_rect(self.visualItemRect(item), self._icon_px)
                 if mrect.adjusted(-4, -4, 4, 4).contains(pos):
                     item_id = int(item.data(ROLE))
                     global_pos = self.viewport().mapToGlobal(pos)
                     event.accept()
                     QTimer.singleShot(0, lambda iid=item_id, gp=global_pos: self.menuRequested.emit(iid, gp))
                     return
+            else:
+                self.clearSelection()
+                self.setCurrentRow(-1)
         super().mousePressEvent(event)
+
+    def startDrag(self, supportedActions):
+        items = self.selectedItems()
+        if not items:
+            return
+        mime = self.mimeData(items)
+        if mime is None:
+            return
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        icon = items[0].icon()
+        if not icon.isNull():
+            pm = icon.pixmap(self._icon_px, self._icon_px)
+            if not pm.isNull():
+                drag.setPixmap(pm)
+                drag.setHotSpot(QPoint(pm.width() // 2, pm.height() // 2))
+        # Do NOT delegate to super().startDrag() — Qt removes the row from QListWidget
+        # on MoveAction before our deferred reorder callback runs, making icons vanish.
+        drag.exec(Qt.DropAction.MoveAction)
 
     def mimeData(self, items):
         mime = QMimeData()

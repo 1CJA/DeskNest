@@ -65,6 +65,7 @@ from desknest.ui.widgets import (
 )
 from desknest.windows.backdrop import apply_window_effects, update_round_region
 from desknest.windows.hotkey import GlobalHotkey
+from desknest.windows.icons import load_hd_icon
 from desknest.windows.startup import is_startup_enabled, set_startup_enabled
 
 
@@ -132,6 +133,8 @@ class MainWindow(QMainWindow):
 
     def _notify(self, message: str, timeout: int = 4500):
         self.statusBar().showMessage(message, timeout)
+
+    def _toast(self, message: str, timeout: int = 5000):
         if hasattr(self, "toast"):
             self.toast.show_message(message, timeout)
 
@@ -348,12 +351,22 @@ class MainWindow(QMainWindow):
         self.item_list.addAction(launch_action)
 
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.Type.MouseButtonPress and hasattr(self, "search"):
-            if self.search.hasFocus() and watched is not self.search:
-                if not (hasattr(watched, "parentWidget") and self.search.isAncestorOf(watched)):
-                    # Only clear focus for clicks belonging to this window.
-                    if watched is self or (hasattr(watched, "window") and watched.window() is self):
+        if event.type() == QEvent.Type.WindowDeactivate and watched is self:
+            if hasattr(self, "item_list"):
+                self.item_list.clearSelection()
+                self.item_list.setCurrentRow(-1)
+                self.item_list.setProperty("hover_row", -1)
+                self.item_list.viewport().update()
+        elif event.type() == QEvent.Type.MouseButtonPress:
+            in_this_window = watched is self or (hasattr(watched, "window") and watched.window() is self)
+            if in_this_window:
+                if hasattr(self, "search") and self.search.hasFocus() and watched is not self.search:
+                    if not (hasattr(watched, "parentWidget") and self.search.isAncestorOf(watched)):
                         self.search.clearFocus()
+                if hasattr(self, "item_list") and watched is not self.item_list and watched is not self.item_list.viewport():
+                    if not (hasattr(watched, "parentWidget") and self.item_list.isAncestorOf(watched)):
+                        self.item_list.clearSelection()
+                        self.item_list.setCurrentRow(-1)
         return super().eventFilter(watched, event)
 
     # ---- Frameless Window Dragging & Resize ----
@@ -655,7 +668,7 @@ class MainWindow(QMainWindow):
             row.setData(META_ROLE, (item.is_pinned, item.is_favorite, TYPES.get(item.item_type, "文件")))
             row.setToolTip(item.path)
             if item.path not in self._icon_cache:
-                self._icon_cache[item.path] = self.icons.icon(QFileInfo(item.path))
+                self._icon_cache[item.path] = load_hd_icon(item.path, self.icons)
             row.setIcon(self._icon_cache[item.path])
             self.item_list.addItem(row)
 
@@ -779,7 +792,11 @@ class MainWindow(QMainWindow):
 
     # ---- Scan & Import ----
     def _scan_desktop(self):
-        self._show_window()
+        if not self.isVisible() or self.isMinimized():
+            self._show_window()
+        else:
+            self.raise_()
+            self.activateWindow()
         if self._scan_worker and self._scan_worker.isRunning():
             return
         self.scan_button.setEnabled(False)
@@ -798,7 +815,7 @@ class MainWindow(QMainWindow):
         if not found:
             self._notify("扫描完成，没有发现未收纳的项目", 4500)
             return
-        dialog = ScanDialog(found, self.database.categories(), self)
+        dialog = ScanDialog(found, self.database.categories(), self, dark=self.dark_mode)
         if self.current_category_id:
             dialog.category.setCurrentIndex(dialog.category.findData(self.current_category_id))
         if dialog.exec() == dialog.DialogCode.Accepted:
@@ -824,6 +841,18 @@ class MainWindow(QMainWindow):
                     items.append(DesktopScanner.from_path(path))
                 except (OSError, ValueError) as error:
                     errors.append(f"{raw_path}: {error}")
+            existing_by_path = {os.path.normcase(i.path): i for i in self.database.items()}
+            category_names = {c.id: c.name for c in self.database.categories()}
+            dup_entries = []
+            seen_dups = set()
+            for item in items:
+                key = os.path.normcase(item.path)
+                if key in existing_by_path and key not in seen_dups:
+                    seen_dups.add(key)
+                    existing = existing_by_path[key]
+                    cat_name = category_names.get(existing.category_id, "未分类")
+                    short_name = existing.name if len(existing.name) <= 22 else existing.name[:21] + "…"
+                    dup_entries.append((short_name, cat_name))
             added = self.database.add_items(items, category.id)
             duplicates = len(items) - added
             if added:
@@ -838,6 +867,19 @@ class MainWindow(QMainWindow):
                 parts.append(f"{len(errors)} 个无法读取")
             parts.append("原文件保留，可按 Ctrl+Z 撤销" if added else "原文件保留")
             self._notify(" · ".join(parts), 7000)
+            if dup_entries:
+                if len(dup_entries) == 1:
+                    name, cat_name = dup_entries[0]
+                    toast_msg = f"已存在：「{name}」已在「{cat_name}」分区"
+                elif len(dup_entries) == 2:
+                    details = " · ".join(f"「{n}」在「{c}」" for n, c in dup_entries)
+                    toast_msg = f"已存在：{details}"
+                else:
+                    details = "、".join(f"「{n}」在「{c}」" for n, c in dup_entries[:2])
+                    toast_msg = f"已存在 {len(dup_entries)} 项：{details} 等"
+                if added:
+                    toast_msg = f"已新收纳 {added} 项 · {toast_msg}"
+                self._toast(toast_msg, 5500)
             if errors:
                 logging.warning("Some dropped paths could not be imported: %s", errors)
                 detail = "\n".join(errors[:5])
@@ -858,6 +900,11 @@ class MainWindow(QMainWindow):
             try:
                 self.launcher.launch(item)
                 self._notify(f"已启动：{item.name}", 3000)
+                if hasattr(self, "item_list"):
+                    self.item_list.clearSelection()
+                    self.item_list.setCurrentRow(-1)
+                    self.item_list.setProperty("hover_row", -1)
+                    self.item_list.viewport().update()
             except Exception as error:
                 self._show_error("无法启动", error)
 
@@ -1032,15 +1079,17 @@ class MainWindow(QMainWindow):
             self._show_window()
 
     def _show_window(self):
+        was_hidden = not self.isVisible() or self.isMinimized()
         self._stop_window_anim()
         self.setWindowOpacity(1.0)
-        if self._saved_geometry is not None and not self.isMaximized():
-            self.setGeometry(self._saved_geometry)
-        self.showNormal()
-        self._sync_window_region()
+        if was_hidden:
+            if self._saved_geometry is not None and not self.isMaximized():
+                self.setGeometry(self._saved_geometry)
+            self.showNormal()
+            self._sync_window_region()
         self.raise_()
         self.activateWindow()
-        if self._integrations and not self.isMaximized():
+        if was_hidden and self._integrations and not self.isMaximized():
             end_geo = self.geometry()
             sw = max(int(end_geo.width() * 0.86), 400)
             sh = max(int(end_geo.height() * 0.86), 260)
