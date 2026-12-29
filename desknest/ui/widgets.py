@@ -25,6 +25,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QFrame,
     QHBoxLayout,
@@ -501,13 +502,38 @@ def _card_tile_rect(item_rect: QRect, icon_px: int) -> QRectF:
     return tile
 
 
-def _more_button_rect(item_rect: QRect, icon_px: int = 48) -> QRectF:
+def _card_plate_rect(item_rect: QRect, icon_px: int, active: bool = False) -> QRectF:
     tile = _card_tile_rect(item_rect, icon_px)
-    return QRectF(tile.right() - 26, tile.top() + 5, 21, 21)
+    plate_size = icon_px + 20
+    rect = QRectF(
+        tile.center().x() - plate_size / 2,
+        tile.top() + 18,
+        plate_size,
+        plate_size,
+    )
+    if active:
+        rect = rect.adjusted(-2.5, -2.5, 2.5, 2.5)
+    return rect
+
+
+def _more_button_rect(item_rect: QRect, icon_px: int = 48) -> QRectF:
+    plate = _card_plate_rect(item_rect, icon_px, active=True)
+    return QRectF(plate.right() - 12, plate.top() - 7, 21, 21)
+
+
+def _card_hit_rect(item_rect: QRect, icon_px: int = 48) -> QRectF:
+    """Tight interactive bounds covering only the icon plate, label, and corner menu button."""
+    plate = _card_plate_rect(item_rect, icon_px, active=False)
+    mrect = _more_button_rect(item_rect, icon_px)
+    left = plate.left() - 4
+    right = max(plate.right() + 4, mrect.right() + 3)
+    top = min(plate.top() - 3, mrect.top() - 3)
+    bottom = plate.bottom() + 28
+    return QRectF(left, top, right - left, bottom - top)
 
 
 class CardDelegate(QStyledItemDelegate):
-    """Borderless macOS Launchpad-style floating icon delegate."""
+    """Borderless macOS Launchpad-style floating icon delegate (Scheme A)."""
 
     def sizeHint(self, option, index):
         return self.parent().gridSize()
@@ -516,102 +542,306 @@ class CardDelegate(QStyledItemDelegate):
         grid = self.parent()
         dark = bool(grid.property("dark"))
         hovered_row = grid.property("hover_row")
-        is_hover = hovered_row == index.row() or bool(option.state & QStyle.StateFlag.State_MouseOver)
+        # Rely strictly on ItemGrid's tight hit-tested hover_row (not Qt's full-cell State_MouseOver).
+        is_hover = hovered_row == index.row()
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        active = is_hover or selected
 
         icon_px = grid.iconSize().width()
         tile = _card_tile_rect(option.rect, icon_px)
+        base_plate = _card_plate_rect(option.rect, icon_px, active=False)
+        plate_rect = _card_plate_rect(option.rect, icon_px, active=active)
+        plate_size = plate_rect.width()
+        corner_r = plate_size * 0.24
+
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-        # Hover / selected translucent halo (NO default boxy borders!)
-        if is_hover or selected:
-            if dark:
-                fill = QColor(255, 255, 255, 24 if is_hover else 15)
-                border = QColor(255, 255, 255, 42 if is_hover else 24)
-            else:
-                fill = QColor(255, 255, 255, 195 if is_hover else 130)
-                border = QColor(255, 255, 255, 235 if is_hover else 180)
-            painter.setBrush(fill)
-            painter.setPen(QPen(border, 1.0))
-            painter.drawRoundedRect(tile, 20, 20)
+        meta = index.data(META_ROLE)
+        pinned, favorite = (bool(meta[0]), bool(meta[1])) if meta else (False, False)
 
-        icon_px = grid.iconSize().width()
-        # Subtle unified squircle plate behind icon for clean visual rhythm
-        plate_size = icon_px + 20
-        plate_rect = QRectF(
-            tile.center().x() - plate_size / 2,
-            tile.top() + 18,
-            plate_size,
-            plate_size,
-        )
+        # Smooth Gaussian-like ambient glow:
+        # - hover (light): neutral soft slate shadow (never conflicts with pinned blue)
+        # - hover (dark): soft white glow
+        # - pinned: soft blue glow
+        # - favorite: soft warm amber glow
+        # - selected: distinct crisp blue border + subtle blue tint
+        glow_rgb: tuple[int, int, int] | None = None
+        peak_alpha = 0
+        max_expand = 8.0
+        border_override: QColor | None = None
+        bg_override: QColor | None = None
+        border_width = 1.1 if active else 0.8
+
+        if active:
+            if is_hover and not selected:
+                if pinned:
+                    glow_rgb = (96, 165, 250)
+                    peak_alpha = 32
+                    max_expand = 10.5
+                    border_override = QColor(96, 165, 250, 185)
+                elif favorite:
+                    glow_rgb = (251, 191, 36)
+                    peak_alpha = 30
+                    max_expand = 10.5
+                    border_override = QColor(251, 191, 36, 180)
+                elif dark:
+                    glow_rgb = (255, 255, 255)
+                    peak_alpha = 26
+                    max_expand = 10.5
+                else:
+                    # Neutral soft slate elevation on light theme (zero blue clash with pinned).
+                    glow_rgb = (30, 41, 59)
+                    peak_alpha = 18
+                    max_expand = 9.5
+                    border_override = QColor(30, 41, 59, 44)
+            else:
+                # Selected (marquee / Ctrl+A / Ctrl+Click): crisp blue border + faint blue fill.
+                glow_rgb = (59, 130, 246)
+                peak_alpha = 24 if is_hover else 18
+                max_expand = 9.5
+                border_override = QColor(59, 130, 246, 225 if is_hover else 205) if not dark else QColor(96, 165, 250, 225 if is_hover else 200)
+                bg_override = QColor(59, 130, 246, 30 if is_hover else 24) if not dark else QColor(96, 165, 250, 56 if is_hover else 44)
+                border_width = 1.5
+        elif pinned:
+            glow_rgb = (96, 165, 250)
+            peak_alpha = 20
+            max_expand = 7.5
+            border_override = QColor(96, 165, 250, 118 if dark else 145)
+        elif favorite:
+            glow_rgb = (251, 191, 36)
+            peak_alpha = 18
+            max_expand = 7.5
+            border_override = QColor(251, 191, 36, 112 if dark else 140)
+
+        if glow_rgb is not None and peak_alpha > 0:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            steps = 14 if active else 10
+            for s in range(steps):
+                t = s / (steps - 1)
+                expand = 0.6 + t * max_expand
+                alpha = int(round(peak_alpha * ((1.0 - t) ** 2.1)))
+                if alpha <= 0:
+                    continue
+                r = corner_r + expand * 0.55
+                painter.setPen(QPen(QColor(*glow_rgb, alpha), 2.0))
+                painter.drawRoundedRect(plate_rect.adjusted(-expand, -expand, expand, expand), r, r)
+
         # Soft ambient drop shadow beneath the icon plate
-        shadow_rect = plate_rect.translated(0, 3)
-        painter.setBrush(QColor(0, 0, 0, 42 if dark else 16))
+        shadow_rect = plate_rect.translated(0, 4 if active else 3)
+        painter.setBrush(QColor(0, 0, 0, 56 if (dark and active) else (42 if dark else (28 if active else 16))))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(shadow_rect, plate_size * 0.24, plate_size * 0.24)
+        painter.drawRoundedRect(shadow_rect, corner_r, corner_r)
 
         if dark:
-            plate_bg = QColor(255, 255, 255, 20)
-            plate_border = QColor(255, 255, 255, 28)
+            plate_bg = bg_override or QColor(255, 255, 255, 58 if active else 20)
+            plate_border = border_override or QColor(255, 255, 255, 118 if active else 28)
         else:
-            plate_bg = QColor(255, 255, 255, 228)
-            plate_border = QColor(255, 255, 255, 245)
+            plate_bg = bg_override or QColor(255, 255, 255, 248 if active else 228)
+            plate_border = border_override or QColor(255, 255, 255, 255 if active else 245)
         painter.setBrush(plate_bg)
-        painter.setPen(QPen(plate_border, 0.8))
-        painter.drawRoundedRect(plate_rect, plate_size * 0.24, plate_size * 0.24)
+        painter.setPen(QPen(plate_border, border_width if (active or border_override) else 0.8))
+        painter.drawRoundedRect(plate_rect, corner_r, corner_r)
 
         # Draw actual application / file icon centered inside squircle plate
         icon = index.data(Qt.ItemDataRole.DecorationRole)
         if icon is not None:
+            draw_icon_px = icon_px + (3 if active else 0)
             icon_rect = QRect(
-                int(plate_rect.center().x() - icon_px / 2),
-                int(plate_rect.center().y() - icon_px / 2),
-                icon_px,
-                icon_px,
+                int(plate_rect.center().x() - draw_icon_px / 2),
+                int(plate_rect.center().y() - draw_icon_px / 2),
+                draw_icon_px,
+                draw_icon_px,
             )
             icon.paint(painter, icon_rect)
 
-        # Subtle pin / favorite badges near top-right of the icon plate
-        meta = index.data(META_ROLE)
-        if meta:
-            pinned, favorite, _ = meta
-            if pinned:
-                pm = svg_pixmap("pin_filled", "#5EA8FF" if dark else "#007AFF", size=14)
-                painter.drawPixmap(int(plate_rect.right() - 8), int(plate_rect.top() - 4), pm)
-            elif favorite:
-                pm = svg_pixmap("star_filled", "#FBBF24", size=14)
-                painter.drawPixmap(int(plate_rect.right() - 8), int(plate_rect.top() - 4), pm)
-            if pinned and favorite:
-                pm = svg_pixmap("star_filled", "#FBBF24", size=12)
-                painter.drawPixmap(int(plate_rect.left() - 6), int(plate_rect.top() - 3), pm)
-
-        # Hover quick-action '...' bubble
+        # Hover quick-action '...' bubble tucked cleanly onto plate top-right corner
         if is_hover:
             mrect = _more_button_rect(option.rect, icon_px)
-            painter.setBrush(QColor(255, 255, 255, 36 if dark else 220))
-            painter.setPen(QPen(QColor(255, 255, 255, 45 if dark else 20), 0.7))
+            painter.setBrush(QColor(38, 43, 54, 232) if dark else QColor(255, 255, 255, 240))
+            painter.setPen(QPen(QColor(255, 255, 255, 68 if dark else 30), 0.9))
             painter.drawEllipse(mrect)
-            pm = svg_pixmap("more", "#F2F4F8" if dark else "#3C4250", size=13)
-            painter.drawPixmap(int(mrect.center().x() - 6.5), int(mrect.center().y() - 6.5), pm)
+            pm = svg_pixmap("more", "#F2F4F8" if dark else "#3C4250", size=12)
+            painter.drawPixmap(int(mrect.center().x() - 6), int(mrect.center().y() - 6), pm)
 
-        # Clean centered label underneath (no ugly redundant subtitle!)
+        # Clean centered label underneath (bare on frosted canvas!)
         font = QFont(option.font)
         font.setWeight(QFont.Weight.Medium)
         font.setPointSize(9 if icon_px <= 40 else 10)
         painter.setFont(font)
-        painter.setPen(QColor("#ECEFF5" if dark else "#24272E"))
+        painter.setPen(QColor("#FFFFFF" if (dark and active) else ("#ECEFF5" if dark else "#24272E")))
         label_rect = QRectF(
-            tile.left() + 6,
-            plate_rect.bottom() + 8,
-            tile.width() - 12,
+            tile.left() + 4,
+            base_plate.bottom() + 9,
+            tile.width() - 8,
             24,
         )
         text = painter.fontMetrics().elidedText(index.data() or "", Qt.TextElideMode.ElideRight, int(label_rect.width()))
         painter.drawText(label_rect, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, text)
 
         painter.restore()
+
+
+class _OverlayScrollBar(QWidget):
+    """macOS-style sleek overlay scrollbar: hidden at rest, revealed on scroll or hover."""
+
+    def __init__(self, view: QAbstractItemView):
+        super().__init__(view)
+        self._view = view
+        self._opacity = 0.0
+        self._hovered = False
+        self._dragging = False
+        self._drag_offset = 0
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._fade_out)
+
+        self._fade_timer = QTimer(self)
+        self._fade_timer.setInterval(16)
+        self._fade_timer.timeout.connect(self._step_fade)
+        self._target_opacity = 0.0
+
+        sb = view.verticalScrollBar()
+        sb.valueChanged.connect(self._on_scroll)
+        sb.rangeChanged.connect(self._sync_geometry)
+        self._sync_geometry()
+
+    def _sync_geometry(self):
+        bar_w = 14
+        rect = self._view.rect()
+        self.setGeometry(rect.right() - bar_w + 1, rect.top() + 4, bar_w, max(0, rect.height() - 8))
+        self.raise_()
+        if self._view.verticalScrollBar().maximum() <= 0:
+            self._opacity = 0.0
+            self._target_opacity = 0.0
+            self._fade_timer.stop()
+            self._hide_timer.stop()
+        self.update()
+
+    def _on_scroll(self):
+        if self._view.verticalScrollBar().maximum() <= 0:
+            return
+        self._reveal()
+        if not self._hovered and not self._dragging:
+            self._hide_timer.start(900)
+
+    def _reveal(self):
+        self._hide_timer.stop()
+        self._target_opacity = 1.0
+        self._fade_timer.start()
+
+    def _fade_out(self):
+        if self._hovered or self._dragging:
+            return
+        self._target_opacity = 0.0
+        self._fade_timer.start()
+
+    def _step_fade(self):
+        diff = self._target_opacity - self._opacity
+        if abs(diff) < 0.06:
+            self._opacity = self._target_opacity
+            self._fade_timer.stop()
+        else:
+            self._opacity += diff * 0.28
+        self.update()
+
+    def _thumb_rect(self) -> QRectF | None:
+        sb = self._view.verticalScrollBar()
+        maximum = sb.maximum()
+        if maximum <= 0:
+            return None
+        page = sb.pageStep()
+        track_h = max(1, self.height() - 8)
+        total = maximum + page
+        thumb_h = max(32.0, track_h * (page / total))
+        frac = sb.value() / maximum
+        y = 4.0 + frac * (track_h - thumb_h)
+        w = 6.0 if (self._hovered or self._dragging) else 4.5
+        x = self.width() - w - 3.0
+        return QRectF(x, y, w, thumb_h)
+
+    def enterEvent(self, event):
+        if self._view.verticalScrollBar().maximum() > 0:
+            self._hovered = True
+            self._reveal()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        if not self._dragging:
+            self._hide_timer.start(600)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            thumb = self._thumb_rect()
+            if thumb is None:
+                event.ignore()
+                return
+            pos = event.position()
+            if thumb.adjusted(-4, -4, 4, 4).contains(pos):
+                self._dragging = True
+                self._drag_offset = pos.y() - thumb.top()
+                self._reveal()
+            else:
+                # Click on track jumps proportionally
+                sb = self._view.verticalScrollBar()
+                track_h = max(1.0, self.height() - 8.0 - thumb.height())
+                frac = max(0.0, min(1.0, (pos.y() - 4.0 - thumb.height() / 2.0) / track_h))
+                sb.setValue(int(round(frac * sb.maximum())))
+                self._reveal()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            thumb = self._thumb_rect()
+            if thumb is not None:
+                sb = self._view.verticalScrollBar()
+                track_h = max(1.0, self.height() - 8.0 - thumb.height())
+                frac = max(0.0, min(1.0, (event.position().y() - self._drag_offset - 4.0) / track_h))
+                sb.setValue(int(round(frac * sb.maximum())))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            if not self._hovered:
+                self._hide_timer.start(700)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event):
+        QApplication.sendEvent(self._view.viewport(), event)
+        if self._view.verticalScrollBar().maximum() > 0:
+            self._reveal()
+            if not self._hovered and not self._dragging:
+                self._hide_timer.start(900)
+
+    def paintEvent(self, event):
+        if self._opacity <= 0.01:
+            return
+        thumb = self._thumb_rect()
+        if thumb is None:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        dark = bool(self._view.property("dark"))
+        base_alpha = 135 if (self._hovered or self._dragging) else 95
+        alpha = int(round(base_alpha * self._opacity))
+        color = QColor(255, 255, 255, alpha) if dark else QColor(0, 0, 0, alpha)
+        painter.setBrush(color)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(thumb, thumb.width() / 2.0, thumb.width() / 2.0)
 
 
 class ItemGrid(QListWidget):
@@ -631,13 +861,25 @@ class ItemGrid(QListWidget):
         self.setAcceptDrops(True)
         self.setSpacing(0)
         self.setUniformItemSizes(True)
-        self.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        self.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.setWordWrap(False)
         self.setMouseTracking(True)
         self.setProperty("hover_row", -1)
         self.setProperty("dark", False)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setItemDelegate(CardDelegate(self))
+        self._overlay_sb = _OverlayScrollBar(self)
+        self._marquee_origin: QPoint | None = None
+        self._marquee_current: QPoint | None = None
+        self._marquee_active = False
+        self._marquee_base_rows: set[int] = set()
+        self._pressed_on_card = False
+        self._pressed_row = -1
+        self._press_pos: QPoint | None = None
+        self._drag_started = False
+        self._ignore_next_release = False
+        self._modifier_select = False
         self._icon_px = 48
         self.set_icon_size(48)
 
@@ -664,40 +906,206 @@ class ItemGrid(QListWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._update_grid_size()
+        self._overlay_sb._sync_geometry()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._update_grid_size()
+        self._overlay_sb._sync_geometry()
+
+    def selected_item_ids(self) -> list[int]:
+        return [int(it.data(ROLE)) for it in self.selectedItems()]
+
+    def is_on_card(self, pos: QPoint) -> bool:
+        item = self.itemAt(pos)
+        if not item:
+            return False
+        rect = self.visualItemRect(item)
+        return _card_hit_rect(rect, self._icon_px).contains(pos)
+
+    def _marquee_rect(self) -> QRect:
+        if self._marquee_origin is None or self._marquee_current is None:
+            return QRect()
+        return QRect(self._marquee_origin, self._marquee_current).normalized()
 
     def mouseMoveEvent(self, event):
-        item = self.itemAt(event.position().toPoint())
-        row = self.row(item) if item else -1
+        pos = event.position().toPoint()
+        if self._marquee_origin is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            if not self._marquee_active and (pos - self._marquee_origin).manhattanLength() > 5:
+                self._marquee_active = True
+            if self._marquee_active:
+                self._marquee_current = pos
+                sel_rect = self._marquee_rect()
+                for i in range(self.count()):
+                    it = self.item(i)
+                    hit = _card_hit_rect(self.visualItemRect(it), self._icon_px)
+                    it.setSelected((i in self._marquee_base_rows) or hit.intersects(QRectF(sel_rect)))
+                self.setProperty("hover_row", -1)
+                self.viewport().update()
+                event.accept()
+                return
+        if self._pressed_on_card and (event.buttons() & Qt.MouseButton.LeftButton):
+            # Never delegate to QListView.mouseMoveEvent while dragging from a card:
+            # QListView can spawn its native square QRubberBand and fight our selection.
+            if self._press_pos is not None and not self._drag_started:
+                if (pos - self._press_pos).manhattanLength() > QApplication.startDragDistance():
+                    self._drag_started = True
+                    it = self.item(self._pressed_row) if 0 <= self._pressed_row < self.count() else None
+                    if it is not None and not it.isSelected():
+                        self.clearSelection()
+                        it.setSelected(True)
+                        self.setCurrentRow(self._pressed_row)
+                    self._pressed_on_card = False
+                    self._press_pos = None
+                    self._pressed_row = -1
+                    if self.dragEnabled():
+                        self.startDrag(Qt.DropAction.MoveAction)
+                    self._drag_started = False
+            event.accept()
+            return
+        item = self.itemAt(pos)
+        row = self.row(item) if (item and self.is_on_card(pos)) else -1
         if row != self.property("hover_row"):
             self.setProperty("hover_row", row)
             self.viewport().update()
-        super().mouseMoveEvent(event)
+        event.accept()
 
     def leaveEvent(self, event):
-        self.setProperty("hover_row", -1)
-        self.viewport().update()
+        if not self._marquee_active:
+            self.setProperty("hover_row", -1)
+            self.viewport().update()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.position().toPoint()
+            mods = event.modifiers()
+            self._modifier_select = bool(mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
+            self._pressed_on_card = False
+            self._pressed_row = -1
+            self._press_pos = None
+            self._drag_started = False
             item = self.itemAt(pos)
             if item:
-                mrect = _more_button_rect(self.visualItemRect(item), self._icon_px)
+                rect = self.visualItemRect(item)
+                mrect = _more_button_rect(rect, self._icon_px)
                 if mrect.adjusted(-4, -4, 4, 4).contains(pos):
                     item_id = int(item.data(ROLE))
                     global_pos = self.viewport().mapToGlobal(pos)
                     event.accept()
                     QTimer.singleShot(0, lambda iid=item_id, gp=global_pos: self.menuRequested.emit(iid, gp))
                     return
+                if not _card_hit_rect(rect, self._icon_px).contains(pos):
+                    # Clicked blank margin inside the grid cell: start marquee box-selection.
+                    self._ignore_next_release = True
+                    self._marquee_origin = pos
+                    self._marquee_current = pos
+                    self._marquee_active = False
+                    if mods & Qt.KeyboardModifier.ControlModifier:
+                        self._marquee_base_rows = {self.row(it) for it in self.selectedItems()}
+                    else:
+                        self._marquee_base_rows = set()
+                        self.clearSelection()
+                        self.setCurrentRow(-1)
+                    self.setProperty("hover_row", -1)
+                    self.viewport().update()
+                    event.accept()
+                    return
+                # Pressed directly inside a card hit-box: track manually so Qt never spawns QRubberBand.
+                row = self.row(item)
+                self._pressed_on_card = True
+                self._pressed_row = row
+                self._press_pos = pos
+                self._ignore_next_release = False
+                if mods & Qt.KeyboardModifier.ControlModifier:
+                    item.setSelected(not item.isSelected())
+                    self.setCurrentRow(row)
+                elif mods & Qt.KeyboardModifier.ShiftModifier:
+                    cur = self.currentRow()
+                    if cur < 0:
+                        item.setSelected(True)
+                    else:
+                        lo, hi = min(cur, row), max(cur, row)
+                        self.clearSelection()
+                        for i in range(lo, hi + 1):
+                            self.item(i).setSelected(True)
+                    self.setCurrentRow(row)
+                else:
+                    if not item.isSelected() or len(self.selectedItems()) == 1:
+                        self.clearSelection()
+                        item.setSelected(True)
+                        self.setCurrentRow(row)
+                self.viewport().update()
+                event.accept()
+                return
             else:
+                self._ignore_next_release = True
+                self._marquee_origin = pos
+                self._marquee_current = pos
+                self._marquee_active = False
+                if mods & Qt.KeyboardModifier.ControlModifier:
+                    self._marquee_base_rows = {self.row(it) for it in self.selectedItems()}
+                else:
+                    self._marquee_base_rows = set()
+                    self.clearSelection()
+                    self.setCurrentRow(-1)
+                self.viewport().update()
+                event.accept()
+                return
+        elif event.button() == Qt.MouseButton.RightButton:
+            pos = event.position().toPoint()
+            item = self.itemAt(pos)
+            if item and self.is_on_card(pos) and item.isSelected() and len(self.selectedItems()) > 1:
+                # Preserve multi-selection; Qt emits customContextMenuRequested once on release.
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._marquee_origin is not None:
+                self._marquee_origin = None
+                self._marquee_current = None
+                self._marquee_active = False
+                self._marquee_base_rows = set()
+                self._ignore_next_release = False
+                self.viewport().update()
+                event.accept()
+                return
+            if self._pressed_on_card:
+                row = self._pressed_row
+                was_mod = self._modifier_select
+                was_drag = self._drag_started
+                self._pressed_on_card = False
+                self._pressed_row = -1
+                self._press_pos = None
+                self._drag_started = False
+                self._modifier_select = False
+                pos = event.position().toPoint()
+                it = self.item(row) if 0 <= row < self.count() else None
+                if not was_drag and not was_mod and it is not None and self.is_on_card(pos):
+                    self.itemClicked.emit(it)
+                event.accept()
+                return
+            pos = event.position().toPoint()
+            if getattr(self, "_ignore_next_release", False) or not self.is_on_card(pos):
+                self._ignore_next_release = False
                 self.clearSelection()
                 self.setCurrentRow(-1)
-        super().mousePressEvent(event)
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._marquee_active and self._marquee_origin is not None and self._marquee_current is not None:
+            rect = QRectF(self._marquee_rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            painter = QPainter(self.viewport())
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setBrush(QColor(96, 165, 250, 42))
+            painter.setPen(QPen(QColor(96, 165, 250, 175), 1.0))
+            painter.drawRoundedRect(rect, 8, 8)
+            painter.end()
 
     def startDrag(self, supportedActions):
         items = self.selectedItems()
@@ -750,6 +1158,72 @@ class ItemGrid(QListWidget):
             event.accept()
         except ValueError:
             event.ignore()
+
+
+class GlassTooltip(QWidget):
+    """Pure rounded translucent tooltip with zero square OS window corners."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.ToolTip
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._text = ""
+        self._dark = True
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._reveal)
+        self._pending_anchor: QWidget | None = None
+        self.hide()
+
+    def schedule(self, anchor: QWidget, text: str, dark: bool, delay_ms: int = 380):
+        self._text = text
+        self._dark = dark
+        self._pending_anchor = anchor
+        self._timer.start(delay_ms)
+
+    def cancel(self):
+        self._timer.stop()
+        self._pending_anchor = None
+        self.hide()
+
+    def _reveal(self):
+        anchor = self._pending_anchor
+        if anchor is None or not anchor.isVisible() or not self._text:
+            return
+        fm = self.fontMetrics()
+        w = fm.horizontalAdvance(self._text) + 22
+        h = 28
+        self.setFixedSize(w, h)
+        gp = anchor.mapToGlobal(QPoint(anchor.width() // 2, anchor.height()))
+        self.move(gp.x() - w // 2, gp.y() + 6)
+        self.update()
+        self.show()
+        self.raise_()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        if self._dark:
+            fill = QColor(34, 38, 48, 240)
+            border = QColor(255, 255, 255, 36)
+            fg = QColor("#F2F4F8")
+        else:
+            fill = QColor(252, 253, 255, 246)
+            border = QColor(0, 0, 0, 26)
+            fg = QColor("#1F2329")
+        painter.setBrush(fill)
+        painter.setPen(QPen(border, 1.0))
+        painter.drawRoundedRect(rect, 9, 9)
+        painter.setPen(fg)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._text)
 
 
 class ToastLabel(QLabel):

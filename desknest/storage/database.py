@@ -192,6 +192,24 @@ class Database:
         with self._edit('移动到分区') as c:
             c.execute('UPDATE items SET category_id=?,updated_at=? WHERE id=?', (category_id, utc_now(), item_id))
 
+    def remove_item_from_category(self, item_id):
+        with self._edit('移出分区') as c:
+            c.execute('UPDATE items SET category_id=NULL,updated_at=? WHERE id=?', (utc_now(), item_id))
+
+    def remove_items_from_category(self, item_ids):
+        ids = [int(i) for i in item_ids]
+        if not ids:
+            return
+        with self._edit('批量移出分区') as c:
+            c.executemany('UPDATE items SET category_id=NULL,updated_at=? WHERE id=?', [(utc_now(), i) for i in ids])
+
+    def delete_items(self, item_ids):
+        ids = [int(i) for i in item_ids]
+        if not ids:
+            return
+        with self._edit('批量移除引用') as c:
+            c.executemany('DELETE FROM items WHERE id=?', [(i,) for i in ids])
+
     def reorder_items(self, ordered_ids):
         if len(set(ordered_ids)) != len(ordered_ids):
             raise ValueError('项目顺序无效。')

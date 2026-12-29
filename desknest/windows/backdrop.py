@@ -117,6 +117,48 @@ def apply_window_effects(hwnd: int, dark: bool) -> bool:
     return ok
 
 
+# Window style flags to restore native taskbar click-to-minimize on frameless windows
+_GWL_STYLE = -16
+_WS_MINIMIZEBOX = 0x00020000
+_WS_MAXIMIZEBOX = 0x00010000
+_WS_SYSMENU = 0x00080000
+_SWP_NOMOVE = 0x0002
+_SWP_NOSIZE = 0x0001
+_SWP_NOZORDER = 0x0004
+_SWP_FRAMECHANGED = 0x0020
+
+
+def enable_taskbar_minimize(hwnd: int) -> None:
+    """Ensure a frameless window supports clicking its taskbar button to minimize/restore."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+        get_long = user32.GetWindowLongPtrW if is_64 else user32.GetWindowLongW
+        set_long = user32.SetWindowLongPtrW if is_64 else user32.SetWindowLongW
+        get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_long.restype = ctypes.c_ssize_t if is_64 else ctypes.c_long
+        set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t if is_64 else ctypes.c_long]
+        set_long.restype = ctypes.c_ssize_t if is_64 else ctypes.c_long
+
+        style = get_long(wintypes.HWND(hwnd), _GWL_STYLE)
+        needed = _WS_MINIMIZEBOX | _WS_MAXIMIZEBOX | _WS_SYSMENU
+        if (style & needed) != needed:
+            set_long(wintypes.HWND(hwnd), _GWL_STYLE, style | needed)
+            user32.SetWindowPos(
+                wintypes.HWND(hwnd),
+                None,
+                0,
+                0,
+                0,
+                0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_FRAMECHANGED,
+            )
+    except Exception:
+        pass
+
+
 def update_round_region(hwnd: int, width: int, height: int, radius: int = 22) -> None:
     """Clip Windows 10 blur region slightly inset so Qt's 8-bit anti-aliased corners stay smooth."""
     if sys.platform != "win32" or not hwnd or _is_win11():

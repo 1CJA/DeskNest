@@ -58,12 +58,13 @@ from desknest.ui.widgets import (
     Background,
     CategoryListWidget,
     FileDropLabel,
+    GlassTooltip,
     ItemGrid,
     SegmentedFilter,
     ToastLabel,
     make_glass_menu,
 )
-from desknest.windows.backdrop import apply_window_effects, update_round_region
+from desknest.windows.backdrop import apply_window_effects, enable_taskbar_minimize, update_round_region
 from desknest.windows.hotkey import GlobalHotkey
 from desknest.windows.icons import load_hd_icon
 from desknest.windows.startup import is_startup_enabled, set_startup_enabled
@@ -238,9 +239,17 @@ class MainWindow(QMainWindow):
         self.search.setAcceptDrops(False)
         self.search.setObjectName("search")
         self.search.setPlaceholderText("搜索应用、文件…")
-        self.search.setClearButtonEnabled(True)
-        self.search.textChanged.connect(self._refresh_items)
+        self.search.setClearButtonEnabled(False)
+        self.search.textChanged.connect(self._on_search_changed)
         s_layout.addWidget(self.search, 1)
+        self.search_clear_btn = QPushButton()
+        self.search_clear_btn.setObjectName("search_clear")
+        self.search_clear_btn.setFixedSize(20, 20)
+        self.search_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.search_clear_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.search_clear_btn.hide()
+        self.search_clear_btn.clicked.connect(self.search.clear)
+        s_layout.addWidget(self.search_clear_btn)
         header.addWidget(self.search_box, 1)
 
         # Soft frosted glass scan button
@@ -258,23 +267,29 @@ class MainWindow(QMainWindow):
         self.win_min_btn = QPushButton()
         self.win_min_btn.setObjectName("win_btn")
         self.win_min_btn.setFixedSize(32, 30)
-        self.win_min_btn.setToolTip("最小化")
         self.win_min_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.win_min_btn.clicked.connect(self._minimize_animated)
 
         self.win_max_btn = QPushButton()
         self.win_max_btn.setObjectName("win_btn")
         self.win_max_btn.setFixedSize(32, 30)
-        self.win_max_btn.setToolTip("最大化 / 还原")
         self.win_max_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.win_max_btn.clicked.connect(self._toggle_maximize)
 
         self.win_close_btn = QPushButton()
         self.win_close_btn.setObjectName("win_close_btn")
         self.win_close_btn.setFixedSize(32, 30)
-        self.win_close_btn.setToolTip("关闭")
         self.win_close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.win_close_btn.clicked.connect(self.close)
+
+        self._win_tooltip = GlassTooltip(self)
+        self._win_tip_map = {
+            self.win_min_btn: "最小化",
+            self.win_max_btn: "最大化",
+            self.win_close_btn: "关闭",
+        }
+        for btn in self._win_tip_map:
+            btn.installEventFilter(self)
 
         win_controls.addWidget(self.win_min_btn)
         win_controls.addWidget(self.win_max_btn)
@@ -311,7 +326,7 @@ class MainWindow(QMainWindow):
         # Borderless Launchpad icon grid
         self.item_list = ItemGrid()
         self.item_list.filesDropped.connect(self._queue_file_import)
-        self.item_list.itemClicked.connect(lambda row: self._launch_item(row.data(ROLE)))
+        self.item_list.itemClicked.connect(self._on_item_clicked)
         self.item_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.item_list.customContextMenuRequested.connect(self._context_menu)
         self.item_list.menuRequested.connect(self._show_item_menu_at)
@@ -350,9 +365,29 @@ class MainWindow(QMainWindow):
         )
         self.item_list.addAction(launch_action)
 
+        select_all_action = QAction(self)
+        select_all_action.setShortcut(QKeySequence.StandardKey.SelectAll)
+        select_all_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        select_all_action.triggered.connect(self._select_all_items)
+        self.addAction(select_all_action)
+
+        delete_action = QAction(self)
+        delete_action.setShortcut(QKeySequence.StandardKey.Delete)
+        delete_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        delete_action.triggered.connect(self._delete_selected_items_shortcut)
+        self.addAction(delete_action)
+
     def eventFilter(self, watched, event):
+        if hasattr(self, "_win_tip_map") and watched in self._win_tip_map:
+            etype = event.type()
+            if etype == QEvent.Type.Enter:
+                self._win_tooltip.schedule(watched, self._win_tip_map[watched], self.dark_mode)
+            elif etype in (QEvent.Type.Leave, QEvent.Type.MouseButtonPress, QEvent.Type.Hide):
+                self._win_tooltip.cancel()
         if event.type() == QEvent.Type.WindowDeactivate and watched is self:
-            if hasattr(self, "item_list"):
+            if hasattr(self, "_win_tooltip"):
+                self._win_tooltip.cancel()
+            if QApplication.activeModalWidget() is None and hasattr(self, "item_list"):
                 self.item_list.clearSelection()
                 self.item_list.setCurrentRow(-1)
                 self.item_list.setProperty("hover_row", -1)
@@ -430,7 +465,9 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
-        apply_window_effects(int(self.winId()), self.dark_mode)
+        hwnd = int(self.winId())
+        enable_taskbar_minimize(hwnd)
+        apply_window_effects(hwnd, self.dark_mode)
         self._sync_window_region()
         if hasattr(self, "toast"):
             self.toast._reposition()
@@ -545,7 +582,10 @@ class MainWindow(QMainWindow):
         self.tray.setContextMenu(self.tray_menu)
         self.tray.activated.connect(
             lambda reason: self._show_window()
-            if reason == QSystemTrayIcon.ActivationReason.DoubleClick
+            if reason in (
+                QSystemTrayIcon.ActivationReason.Trigger,
+                QSystemTrayIcon.ActivationReason.DoubleClick,
+            )
             else None
         )
         self.tray.show()
@@ -554,6 +594,14 @@ class MainWindow(QMainWindow):
         icon_color = "#D5DBE6" if self.dark_mode else "#3C4250"
         muted_color = "#9AA3B5" if self.dark_mode else "#767C88"
         self.search_icon.setPixmap(svg_pixmap("search", muted_color, size=14))
+        if hasattr(self, "search_clear_btn"):
+            self.search_clear_btn.setIcon(svg_icon("win_close", muted_color, size=10, stroke_width=1.6))
+            self.search_clear_btn.setIconSize(QSize(10, 10))
+            hover_bg = "rgba(255,255,255,0.14)" if self.dark_mode else "rgba(0,0,0,0.08)"
+            self.search_clear_btn.setStyleSheet(
+                f"QPushButton#search_clear {{ background: transparent; border: none; border-radius: 10px; padding: 0; }}"
+                f"QPushButton#search_clear:hover {{ background: {hover_bg}; }}"
+            )
         self.add_cat_button.setIcon(svg_icon("plus", muted_color, size=14))
         self.add_cat_button.setIconSize(QSize(14, 14))
         self.footer_settings_btn.setIcon(svg_icon("settings", muted_color, size=16))
@@ -647,6 +695,11 @@ class MainWindow(QMainWindow):
         self.type_filter = kind
         self._refresh_items()
 
+    def _on_search_changed(self, text: str = ""):
+        if hasattr(self, "search_clear_btn"):
+            self.search_clear_btn.setVisible(bool(text))
+        self._refresh_items()
+
     def _refresh_items(self):
         query = self.search.text().strip()
         if query:
@@ -666,7 +719,6 @@ class MainWindow(QMainWindow):
             row = QListWidgetItem(item.name)
             row.setData(ROLE, item.id)
             row.setData(META_ROLE, (item.is_pinned, item.is_favorite, TYPES.get(item.item_type, "文件")))
-            row.setToolTip(item.path)
             if item.path not in self._icon_cache:
                 self._icon_cache[item.path] = load_hd_icon(item.path, self.icons)
             row.setIcon(self._icon_cache[item.path])
@@ -706,6 +758,9 @@ class MainWindow(QMainWindow):
         else:
             self.current_view = "all"
             self.current_category_id = None
+        if self.search.text():
+            self.search.clear()
+            return
         self._refresh_items()
 
     # ---- Mutations ----
@@ -894,6 +949,40 @@ class MainWindow(QMainWindow):
             self._show_error("拖入收纳失败", error)
 
     # ---- Item Actions ----
+    def _select_all_items(self):
+        if self.search.hasFocus() or not self.item_list.isVisible():
+            return
+        self.item_list.setFocus()
+        self.item_list.selectAll()
+
+    def _delete_selected_items_shortcut(self):
+        if self.search.hasFocus():
+            return
+        self._delete_selected_items()
+
+    def _on_item_clicked(self, row):
+        if getattr(self.item_list, "_modifier_select", False) or len(self.item_list.selectedItems()) > 1:
+            return
+        self._launch_item(row.data(ROLE))
+
+    def _delete_selected_items(self):
+        ids = self.item_list.selected_item_ids()
+        if not ids:
+            return
+        if len(ids) == 1:
+            self._mutate(lambda: self.database.delete_item(ids[0]), "已移除引用，可按 Ctrl+Z 撤销")
+            return
+        dialog = ConfirmDialog(
+            "批量移除引用",
+            f"确定从 DeskNest 中移除所选的 {len(ids)} 项引用吗？\n原始文件仍保留在桌面，可按 Ctrl+Z 撤销。",
+            confirm_text="移除引用",
+            danger=True,
+            dark=self.dark_mode,
+            parent=self,
+        )
+        if dialog.exec() == dialog.DialogCode.Accepted:
+            self._mutate(lambda: self.database.delete_items(ids), f"已移除 {len(ids)} 项引用，可按 Ctrl+Z 撤销")
+
     def _launch_item(self, item_id):
         item = self.database.item(item_id)
         if item:
@@ -913,11 +1002,30 @@ class MainWindow(QMainWindow):
 
     def _context_menu(self, position):
         row = self.item_list.itemAt(position)
-        if not row:
+        if not row or not self.item_list.is_on_card(position):
             return
         self._show_item_menu_at(int(row.data(ROLE)), self.item_list.viewport().mapToGlobal(position))
 
     def _show_item_menu_at(self, item_id: int, global_pos: QPoint):
+        selected_ids = self.item_list.selected_item_ids()
+        if len(selected_ids) > 1 and item_id in selected_ids:
+            menu = make_glass_menu(self)
+            remove_from_cat = (
+                menu.addAction(f"移出当前分区 ({len(selected_ids)} 项)")
+                if self.current_view == "category"
+                else None
+            )
+            remove = menu.addAction(f"移除引用 ({len(selected_ids)} 项)")
+            chosen = menu.exec(global_pos)
+            if remove_from_cat is not None and chosen == remove_from_cat:
+                self._mutate(
+                    lambda: self.database.remove_items_from_category(selected_ids),
+                    f"已将 {len(selected_ids)} 项移出当前分区",
+                )
+            elif chosen == remove:
+                self._delete_selected_items()
+            return
+
         item = self.database.item(item_id)
         if not item:
             return
@@ -929,6 +1037,11 @@ class MainWindow(QMainWindow):
         mapping = {moves.addAction(c.name): c.id for c in self.database.categories()}
         reveal = menu.addAction("打开所在位置")
         menu.addSeparator()
+        remove_from_cat = (
+            menu.addAction("移出当前分区")
+            if self.current_view == "category" and item.category_id is not None
+            else None
+        )
         remove = menu.addAction("移除引用")
         chosen = menu.exec(global_pos)
         if chosen == launch:
@@ -944,6 +1057,8 @@ class MainWindow(QMainWindow):
                 self.launcher.reveal(item)
             except Exception as error:
                 self._show_error("打开位置失败", error)
+        elif remove_from_cat is not None and chosen == remove_from_cat:
+            self._mutate(lambda: self.database.remove_item_from_category(item.id), "已移出当前分区，仍保留在「全部项目」中")
         elif chosen == remove:
             self._mutate(lambda: self.database.delete_item(item.id), "已移除引用，可按 Ctrl+Z 撤销")
 

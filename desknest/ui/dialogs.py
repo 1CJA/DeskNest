@@ -340,7 +340,6 @@ class ScanDialog(_FramelessGlassDialog):
         for item in items:
             row = QListWidgetItem(item.name)
             row.setData(Qt.ItemDataRole.UserRole, item)
-            row.setToolTip(item.path)
             row.setIcon(load_hd_icon(item.path, icons))
             row.setCheckState(Qt.CheckState.Unchecked)
             self.list_widget.addItem(row)
